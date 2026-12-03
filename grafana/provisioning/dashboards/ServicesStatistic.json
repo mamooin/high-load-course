@@ -1216,6 +1216,7 @@
             {
               "refId": "A",
               "expr": "sum by (service) (payment_queue_size{service=~\"$service\", job=\"online-store-job\"})",
+              "interval": "1s",
               "legendFormat": "{{service}} - queued payments",
               "range": true
             }
@@ -2772,7 +2773,7 @@
               "editorMode": "code",
               "exemplar": true,
               "expr": "sum by (name) (rate(executor_completed_tasks_total{}[1m]))",
-              "interval": "",
+              "interval": "1s",
               "legendFormat": "{{name}}",
               "range": true,
               "refId": "A"
@@ -2870,7 +2871,7 @@
               "editorMode": "code",
               "exemplar": true,
               "expr": "sum by (name) (executor_active_threads{})",
-              "interval": "",
+              "interval": "1s",
               "legendFormat": "{{name}}",
               "range": true,
               "refId": "A"
