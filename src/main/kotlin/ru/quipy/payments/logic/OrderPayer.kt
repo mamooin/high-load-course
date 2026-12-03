@@ -2,6 +2,7 @@ package ru.quipy.payments.logic
 
 import io.github.resilience4j.ratelimiter.RateLimiter
 import io.github.resilience4j.ratelimiter.RateLimiterConfig
+import io.micrometer.core.instrument.FunctionCounter
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
 import kotlinx.coroutines.delay
@@ -82,6 +83,22 @@ class OrderPayer(
             .tag("service", environment.getRequiredProperty("payment.service-name"))
             .register(meterRegistry)
 
+    private val paymentActiveThreads = Gauge.builder(
+        "executor.active",
+        paymentExecutor) { it.activeCount.toDouble() }
+            .baseUnit("threads")
+            .tag("name", "payment-submission-executor")
+            .tag("service", environment.getRequiredProperty("payment.service-name"))
+            .register(meterRegistry)
+
+    private val paymentCompletedTasks = FunctionCounter.builder(
+        "executor.completed",
+        paymentExecutor) { it.completedTaskCount.toDouble() }
+            .baseUnit("tasks")
+            .tag("name", "payment-submission-executor")
+            .tag("service", environment.getRequiredProperty("payment.service-name"))
+            .register(meterRegistry)
+
     suspend fun awaitPaymentPermission(deadline: Long): Boolean {
         val remainingMillis = deadline - System.currentTimeMillis()
         if (remainingMillis < processingTimeReserveSeconds * 1000) return false
@@ -132,6 +149,9 @@ class OrderPayer(
                 logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
 
                 paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+            } catch (e: Exception) {
+                if (e is InterruptedException) Thread.currentThread().interrupt()
+                logger.error("Payment task failed for payment $paymentId, order $orderId", e)
             } finally {
                 releasePayment()
             }

@@ -48,7 +48,9 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
-    private val client = OkHttpClient.Builder().build()
+    private val client = OkHttpClient.Builder()
+        .retryOnConnectionFailure(false)
+        .build()
     private val rateLimiter = SlidingWindowRateLimiter(rateLimitPerSec.toLong(), Duration.ofMillis(1020))
     private val semaphore = Semaphore(parallelRequests, true)
     private var waitingRetries = 0
@@ -129,7 +131,7 @@ class PaymentExternalSystemAdapterImpl(
                     .build()
 
                 val call = client.newCall(request)
-                call.timeout().timeout(timeout.toNanos(), TimeUnit.NANOSECONDS)
+                call.timeout().timeout(ceil(timeout.toNanos() * TIMEOUT_MARGIN).toLong(), TimeUnit.NANOSECONDS)
                 call.timeout().deadlineNanoTime(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(deadline - now()))
                 if (attempt > 1) paymentRetries.increment()
                 val requestStartedAt = System.nanoTime()
