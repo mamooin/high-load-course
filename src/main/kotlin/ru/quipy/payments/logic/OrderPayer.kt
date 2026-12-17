@@ -5,20 +5,26 @@ import io.github.resilience4j.ratelimiter.RateLimiterConfig
 import io.micrometer.core.instrument.FunctionCounter
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
+import jakarta.annotation.PreDestroy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.core.env.Environment
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
+import ru.quipy.payments.repository.PaymentRepository
 import java.time.Duration
 import java.util.*
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.time.Duration.Companion.nanoseconds
 
@@ -31,12 +37,11 @@ class OrderPayer(
 
     companion object {
         private const val DEADLINE_USAGE_RATIO = 0.75
-        private const val QUEUE_WAIT_SECONDS = 1.0
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
     }
 
     @Autowired
-    private lateinit var paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
+    private lateinit var paymentRepository: PaymentRepository
 
     @Autowired
     private lateinit var paymentService: PaymentService
@@ -53,11 +58,21 @@ class OrderPayer(
         parallelRequests / averageProcessingTimeSeconds,
     )
 
+    @Volatile
     private var pendingPaymentsCount = 0
 
-    private val paymentThreads = ceil(processingRate * processingTimeReserveSeconds)
-        .toInt().coerceIn(1, parallelRequests)
-    private val queueCapacity = ceil(processingRate * QUEUE_WAIT_SECONDS).toInt().coerceAtLeast(1)
+    private val maxConcurrentPayments = ceil(
+        processingRate * maxOf(processingTimeReserveSeconds, averageProcessingTimeSeconds)
+    ).toInt().coerceIn(1, parallelRequests)
+    private val paymentSlots = Semaphore(maxConcurrentPayments)
+    private val activePayments get() = maxConcurrentPayments - paymentSlots.availablePermits
+
+    private val queueWaitSeconds = when {
+        averageProcessingTimeSeconds <= processingTimeReserveSeconds -> 1.0
+        maxConcurrentPayments == parallelRequests -> 1.0
+        else -> averageProcessingTimeSeconds
+    }
+    private val queueCapacity = ceil(processingRate * queueWaitSeconds).toInt().coerceAtLeast(1)
 
     private val paymentRateLimiter = RateLimiter.of(
         "incoming-payments",
@@ -67,33 +82,24 @@ class OrderPayer(
             .build()
     )
 
-    private val paymentExecutor = ThreadPoolExecutor(
-        paymentThreads,
-        paymentThreads,
-        0L,
-        TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue<Runnable>(queueCapacity),
-        NamedThreadFactory("payment-submission-executor"),
-        ThreadPoolExecutor.AbortPolicy()
-    )
+    private val paymentScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val completedPayments = AtomicLong()
 
     private val paymentQueueSize = Gauge.builder(
         "payment.queue.size",
-        paymentExecutor.queue) { it.size.toDouble() }
+        this) { (it.pendingPaymentsCount - it.activePayments).coerceAtLeast(0).toDouble() }
             .tag("service", environment.getRequiredProperty("payment.service-name"))
             .register(meterRegistry)
 
-    private val paymentActiveThreads = Gauge.builder(
-        "executor.active",
-        paymentExecutor) { it.activeCount.toDouble() }
-            .baseUnit("threads")
-            .tag("name", "payment-submission-executor")
+    private val paymentActive = Gauge.builder(
+        "payment.active",
+        this) { it.activePayments.toDouble() }
             .tag("service", environment.getRequiredProperty("payment.service-name"))
             .register(meterRegistry)
 
     private val paymentCompletedTasks = FunctionCounter.builder(
         "executor.completed",
-        paymentExecutor) { it.completedTaskCount.toDouble() }
+        completedPayments) { it.get().toDouble() }
             .baseUnit("tasks")
             .tag("name", "payment-submission-executor")
             .tag("service", environment.getRequiredProperty("payment.service-name"))
@@ -103,7 +109,7 @@ class OrderPayer(
         val remainingMillis = deadline - System.currentTimeMillis()
         if (remainingMillis < processingTimeReserveSeconds * 1000) return false
 
-        val timeoutMillis = (remainingMillis - (processingTimeReserveSeconds + QUEUE_WAIT_SECONDS) * 1000)
+        val timeoutMillis = (remainingMillis - (processingTimeReserveSeconds + queueWaitSeconds) * 1000)
             .toLong().coerceAtLeast(0)
         val waitNanos = synchronized(paymentRateLimiter) {
             paymentRateLimiter.changeTimeoutDuration(Duration.ofMillis(timeoutMillis))
@@ -117,7 +123,7 @@ class OrderPayer(
 
     @Synchronized
     fun tryReservePayment(deadline: Long): Boolean {
-        if (pendingPaymentsCount >= paymentThreads + queueCapacity) return false
+        if (!paymentScope.isActive || pendingPaymentsCount >= maxConcurrentPayments + queueCapacity) return false
 
         val remainingSeconds = (deadline - System.currentTimeMillis()) / 1000.0
         val estimatedCompletionSeconds = maxOf(
@@ -137,25 +143,28 @@ class OrderPayer(
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         val createdAt = System.currentTimeMillis()
-        paymentExecutor.submit {
+        paymentScope.launch {
             try {
-                val createdEvent = paymentESService.create {
-                    it.create(
-                        paymentId,
-                        orderId,
-                        amount
-                    )
-                }
-                logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
+                paymentSlots.withPermit {
+                    paymentRepository.create(paymentId, orderId, amount)
+                    logger.trace("Payment $paymentId for order $orderId created.")
 
-                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+                    paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+                }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 if (e is InterruptedException) Thread.currentThread().interrupt()
                 logger.error("Payment task failed for payment $paymentId, order $orderId", e)
-            } finally {
-                releasePayment()
             }
+        }.invokeOnCompletion {
+            releasePayment()
+            completedPayments.incrementAndGet()
         }
         return createdAt
+    }
+
+    @PreDestroy
+    fun shutdown() {
+        paymentScope.cancel()
     }
 }
